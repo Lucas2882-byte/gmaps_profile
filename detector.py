@@ -24,6 +24,10 @@ KEYWORD_PATTERNS = [
     r"\bce\s+profil\s+n'?est\s+pas\s+disponible\b",
     r"\bce\s+contenu\s+n'?est\s+pas\s+disponible\b",
     r"\bthese\s+contributions\s+are\s+hidden\b",
+    r"\baucune\s+contribution\s+publique\b",
+    r"\bno\s+public\s+contributions\b",
+    r"\bcontributions?\s+masqu[eé]es\b",
+    r"\bcontributions?\s+priv[ée]es\b",
 ]
 
 @dataclass
@@ -60,6 +64,24 @@ def _text_snippet(text: str, match: re.Match, radius: int = 120) -> str:
     end = min(len(text), match.end() + radius)
     return re.sub(r"\s+", " ", text[start:end]).strip()
 
+
+def _has_review_markers(html: str) -> bool:
+    """
+    Heuristiques positives très strictes indiquant que des avis concrets sont présents
+    dans le HTML initial (même si la page complète est rendue côté client).
+    """
+    needles = [
+        r"data-review-id=",
+        r'"reviewId"\s*:\s*"',
+        r'aria-label="Avis de',
+        r'aria-label="Reviews by',
+        r'\bsection-review\b',
+        r'\bwidget-pane-review\b',
+    ]
+    low = html.lower()
+    import re as _re
+    return any(_re.search(n, low) for n in needles)
+
 def _analyze_html(html: str) -> (list, Optional[str], int):
     soup = BeautifulSoup(html, "lxml")
     title = (soup.title.string.strip() if soup.title and soup.title.string else None)
@@ -90,33 +112,35 @@ def analyze_profile(url: str, accept_language: Optional[str] = None, timeout: in
         # Heuristics for "limited"
         limited = None
         rationale_parts = []
+
+        # 1) Codes HTTP durs
         if resp.status_code in (404, 410):
             limited = True
             rationale_parts.append(f"Code HTTP {resp.status_code} (profil non disponible).")
+
+        # 2) Consentement
         if "consent" in (resp.url or "").lower():
             rationale_parts.append("Redirection vers une page de consentement détectée — le statut est incertain.")
-        if matched:
+
+        # 3) Mots-clés explicites
+        if matched and limited is None:
             limited = True
-            rationale_parts.append(f"Mots‑clés indicatifs trouvés: {', '.join(matched)}.")
-        # If page clearly shows contributions/posts counters typical of normal profiles, mark as not limited
-        indicators_normal = ["contributions", "avis", "reviews", "photos"]
-        # only weak signal; don't override explicit match
-        if limited is None:
-            normal_hits = sum(1 for w in indicators_normal if w in (html.lower()))
-            if normal_hits >= 2 and resp.status_code == 200:
-                limited = False
-                rationale_parts.append("Signaux de profil actif détectés (contenu d’avis/photos).")
+            rationale_parts.append(f"Mots-clés indicatifs trouvés: {', '.join(matched)}.")
+
+        # 4) Marqueurs forts d'avis réels
+        has_reviews = _has_review_markers(html)
+        if has_reviews and resp.status_code == 200:
+            limited = False
+            rationale_parts.append("Marqueurs d'avis réels détectés (ex: reviewId, data-review-id, aria-label).")
+
+        # 5) Si on n'a aucun marqueur d'avis + pas de mots-clés, on considère 'limité (probable)'
+        if limited is None and not has_reviews:
+            limited = True
+            rationale_parts.append("Aucun marqueur d'avis détecté dans le HTML initial — profil limité (probable).")
 
         if limited is None:
             rationale_parts.append("Aucun signal décisif — statut **inconnu**.")
 
-        snippet = None
-        if matched:
-            # create human-readable snippet
-            text_lower = BeautifulSoup(html, "lxml").get_text(separator=" ").lower()
-            m = re.search(matched[0], text_lower, flags=re.IGNORECASE)
-            if m:
-                snippet = _text_snippet(text_lower, m)
 
         return asdict(Analysis(
             input_url=url,
